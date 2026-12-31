@@ -1,6 +1,7 @@
 """Unit tests for server_workflow.py — name resolution helpers and tool smoke tests."""
 
 import asyncio
+import logging
 import uuid
 from unittest.mock import MagicMock
 
@@ -2334,6 +2335,100 @@ class TestGetWiki:
 
 
 class TestLogin:
+    @pytest.fixture
+    def credentials(self, tmp_path, monkeypatch):
+        monkeypatch.setenv("HOME", str(tmp_path))
+        path = tmp_path / "pm.json"
+        path.write_text('{"username": "test-pm", "password": "pm-secret"}')
+        path.chmod(0o600)
+        return path
+
+    def test_file_preserves_default_session(self, credentials, session, mock_client, monkeypatch):
+        wrapper = MagicMock()
+        factory = MagicMock(return_value=wrapper)
+        monkeypatch.setattr(wf, "TaigaClientWrapper", factory)
+        result = wf.login(credentials_file="~/pm.json")
+        factory.assert_called_once_with(host=wf.settings.host)
+        wrapper.login.assert_called_once_with(username="test-pm", password="pm-secret")
+        assert set(result) == {"session_id"}
+        assert wf.active_sessions[result["session_id"]] is wrapper
+        assert wf.active_sessions[wf.DEFAULT_SESSION_ID] is mock_client
+
+    @pytest.mark.parametrize("mode", [0o644, 0o640, 0o601, 0o620])
+    def test_file_permissions_checked_before_read(self, credentials, mode, monkeypatch):
+        credentials.chmod(mode)
+        load = MagicMock(side_effect=AssertionError("read insecure file"))
+        monkeypatch.setattr(wf.json, "load", load)
+        with pytest.raises(ValueError, match="chmod 600") as err:
+            wf.login(credentials_file=str(credentials))
+        assert str(credentials) in str(err.value)
+        load.assert_not_called()
+
+    @pytest.mark.parametrize(
+        "contents",
+        [
+            None,
+            "pm-secret",
+            "[]",
+            '{"password": "pm-secret"}',
+            '{"username": "test-pm", "password": 42}',
+            '{"username": "", "password": "pm-secret"}',
+        ],
+    )
+    def test_invalid_file_never_uses_env(self, credentials, contents, monkeypatch):
+        factory = MagicMock()
+        monkeypatch.setattr(wf, "TaigaClientWrapper", factory)
+        if contents is None:
+            credentials.unlink()
+        else:
+            credentials.write_text(contents)
+        with pytest.raises(ValueError) as err:
+            wf.login(credentials_file=str(credentials))
+        assert str(credentials) in str(err.value)
+        assert "pm-secret" not in str(err.value)
+        assert "test-pm" not in str(err.value)
+        factory.assert_not_called()
+
+    @pytest.mark.parametrize(
+        "params", [{"username": ""}, {"password": "pm-secret"}, {"host": "https://other.invalid"}]
+    )
+    def test_file_rejects_overrides(self, credentials, params, monkeypatch):
+        factory = MagicMock()
+        monkeypatch.setattr(wf, "TaigaClientWrapper", factory)
+        with pytest.raises(ValueError) as err:
+            wf.login(credentials_file=str(credentials), **params)
+        assert str(credentials) in str(err.value)
+        assert "pm-secret" not in str(err.value)
+        factory.assert_not_called()
+
+    def test_file_login_failure_redacted(self, credentials, monkeypatch, caplog):
+        import src.taiga_client as client
+
+        def failed_auth(username, password):
+            logging.getLogger("pytaigaclient.client").error("API Error: %s", username)
+            raise TaigaException(f"Login failed for {username} with {password}")
+
+        api = MagicMock()
+        api.auth.login.side_effect = failed_auth
+        monkeypatch.setattr(client, "_CompatTaigaClient", lambda host: api)
+        monkeypatch.setattr(client, "start_pangolin_session", lambda host: None)
+        with pytest.raises(ValueError) as err:
+            wf.login(credentials_file=str(credentials))
+        assert str(credentials) in str(err.value)
+        for secret in ("test-pm", "pm-secret"):
+            assert secret not in str(err.value)
+            assert secret not in caplog.text
+        assert not wf.active_sessions
+
+    def test_login_env_defaults(self, monkeypatch):
+        wrapper = MagicMock()
+        monkeypatch.setattr(wf, "TaigaClientWrapper", lambda host: wrapper)
+        monkeypatch.setattr(type(wf.settings), "get_username_value", lambda self: "agent")
+        monkeypatch.setattr(type(wf.settings), "get_password_value", lambda self: "agent-pass")
+        wf.login()
+        wrapper.login.assert_called_once_with(username="agent", password="agent-pass")
+        assert wf.active_sessions[wf.DEFAULT_SESSION_ID] is wrapper
+
     def test_login_success_creates_session(self, monkeypatch):
         wrapper = MagicMock()
         wrapper.login.return_value = True

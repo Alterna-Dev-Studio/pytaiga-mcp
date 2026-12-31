@@ -13,9 +13,11 @@ Start with:
 import json
 import logging
 import os
+import stat
 import sys
 import uuid
 from contextlib import asynccontextmanager
+from contextvars import ContextVar
 from datetime import date
 from typing import Any, AsyncIterator, Dict, List, Optional, Union
 
@@ -578,39 +580,96 @@ def get_default_session() -> Dict[str, Any]:
     }
 
 
+def _read_credentials(path: str) -> tuple[str, str]:
+    def check_mode(mode: int) -> None:
+        if not stat.S_ISREG(mode):
+            raise ValueError(f"{path} must be a regular file")
+        if stat.S_IMODE(mode) & ~0o600:
+            raise ValueError(f"{path} must not be readable by group or others (chmod 600)")
+
+    try:
+        check_mode(os.stat(path).st_mode)
+        with open(path, encoding="utf-8") as stream:
+            # Check the opened file too, in case the path was replaced.
+            check_mode(os.fstat(stream.fileno()).st_mode)
+            try:
+                data = json.load(stream)
+            except (ValueError, RecursionError):
+                raise ValueError(f"Invalid credentials JSON in {path}") from None
+    except OSError:
+        raise ValueError(f"Cannot read credentials from {path}") from None
+    if not isinstance(data, dict) or not all(
+        isinstance(data.get(key), str) and data[key] for key in ("username", "password")
+    ):
+        raise ValueError(f"{path} requires non-empty username and password strings")
+    return data["username"], data["password"]
+
+
+# Both the client and wrapper can log response bodies or authentication errors.
+# Keep other concurrent MCP calls unaffected by suppressing only this login.
+_file_login = ContextVar("file_login", default=False)
+
+
+def _allow_client_log(record: logging.LogRecord) -> bool:
+    return not _file_login.get()
+
+
+logging.getLogger("pytaigaclient.client").addFilter(_allow_client_log)
+logging.getLogger("src.taiga_client").addFilter(_allow_client_log)
+
+
 @mcp.tool(
     "login",
-    description="Log into a Taiga instance. Env vars TAIGA_API_URL, TAIGA_USERNAME, TAIGA_PASSWORD are used as defaults.",
+    description=(
+        "Log into a Taiga instance. TAIGA_API_URL, TAIGA_USERNAME and TAIGA_PASSWORD "
+        "are defaults. For the configured host, pass credentials_file instead of "
+        "username and password to read them from a private JSON file (chmod 600)."
+    ),
 )
 def login(
     host: Optional[str] = None,
     username: Optional[str] = None,
     password: Optional[str] = None,
+    credentials_file: Optional[str] = None,
 ) -> Dict[str, str]:
     actual_host = host or settings.host
-    actual_username = username or settings.get_username_value()
-    actual_password = password or settings.get_password_value()
+    path = os.path.expanduser(credentials_file) if credentials_file is not None else None
+    if path is not None:
+        if username is not None or password is not None:
+            raise ValueError(f"Cannot combine {path} with username or password")
+        if not actual_host or actual_host != settings.host:
+            raise ValueError(f"Only the configured Taiga host can use {path}")
+        actual_username, actual_password = _read_credentials(path)
+    else:
+        actual_username = username or settings.get_username_value()
+        actual_password = password or settings.get_password_value()
     if not actual_host:
         raise ValueError("Host required. Set TAIGA_API_URL or pass host parameter.")
     if not actual_username or not actual_password:
         raise ValueError(
             "Credentials required. Set TAIGA_USERNAME/TAIGA_PASSWORD or pass parameters."
         )
+    token = _file_login.set(path is not None)
     try:
         wrapper = TaigaClientWrapper(host=actual_host)
-        if wrapper.login(username=actual_username, password=actual_password):
-            session_id = str(uuid.uuid4())
-            active_sessions[session_id] = wrapper
-            if DEFAULT_SESSION_ID not in active_sessions:
-                active_sessions[DEFAULT_SESSION_ID] = wrapper
-            return {"session_id": session_id}
-        raise RuntimeError("Login failed.")
-    except (ValueError, TaigaException) as e:
-        logger.error(f"Login failed: {e}", exc_info=False)
-        raise
+        if not wrapper.login(username=actual_username, password=actual_password):
+            raise RuntimeError("Login failed.")
     except Exception as e:
+        if path is not None:
+            raise ValueError(f"Login failed using {path}") from None
+        if isinstance(e, (ValueError, TaigaException)):
+            logger.error(f"Login failed: {e}", exc_info=False)
+            raise
         logger.error(f"Unexpected error during login: {e}", exc_info=True)
         raise RuntimeError("An unexpected server error occurred during login.")
+    finally:
+        _file_login.reset(token)
+
+    session_id = str(uuid.uuid4())
+    active_sessions[session_id] = wrapper
+    if DEFAULT_SESSION_ID not in active_sessions:
+        active_sessions[DEFAULT_SESSION_ID] = wrapper
+    return {"session_id": session_id}
 
 
 @mcp.tool(
